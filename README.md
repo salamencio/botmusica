@@ -1,7 +1,7 @@
 # Bot de musica de salamencio
 
 Copia de [santolv/mibotmusica](https://github.com/santolv/mibotmusica).
-Se conservan los archivos originales `bot.py`, `index.html` y `requirements.txt`.
+El bot mantiene la base original y añade autorizacion de usuario de Spotify con renovacion automatica.
 Bot para un servidor de Discord, con comandos y panel web privado.
 
 ## Desplegar en FadeHost
@@ -55,3 +55,26 @@ La busqueda usa SoundCloud y YouTube y puede fallar por disponibilidad o restric
 El panel usa HTTP Basic: exponlo exclusivamente mediante HTTPS.
 
 Documentacion del alojamiento: https://fadehost.com/docs/discord-bot-hosting/
+
+## Conectar Spotify una vez
+
+El Client ID y el Client Secret identifican la app. Para leer playlists hace falta ademas autorizar una cuenta de Spotify.
+
+1. Activa temporalmente la direccion web HTTPS en Settings de FadeHost.
+2. En la app del Developer Dashboard de Spotify, registra esa direccion seguida de `/spotify/callback` como Redirect URI exacta.
+3. En Discord, un administrador del servidor debe ejecutar `/spotify` y abrir el boton **Conectar Spotify**.
+4. Revisa y acepta los permisos de lectura de playlists en Spotify.
+5. Tras el mensaje **Spotify conectado**, puedes desactivar la direccion web de FadeHost para evitar la suspension del plan gratuito.
+6. Ejecuta `/playlist` con el enlace de Spotify. Se admiten tambien enlaces con `intl-es` y URIs `spotify:playlist:...`.
+
+Solo se solicitan permisos de lectura (`playlist-read-private` y `playlist-read-collaborative`).
+Se conecta una cuenta para el servidor configurado: los usuarios que importen listas utilizaran los permisos de esa cuenta.
+El refresh token se guarda con permisos de archivo privados en `/data/spotify-tokens.json` cuando existe `/data`.
+Fuera del alojamiento se guarda en `.spotify_tokens.json`, excluido de Git.
+Se puede configurar `SPOTIFY_TOKEN_FILE` para usar un volumen persistente.
+Si el alojamiento borra ese archivo al reconstruir o mover la app, vuelve a conectar con `/spotify`.
+Opcionalmente, `SPOTIFY_REDIRECT_URI` fija la URL exacta del callback y `SPOTIFY_REFRESH_TOKEN` permite suministrar la autorizacion mediante una variable privada.
+No publiques estos archivos ni valores. Las pruebas no utilizan credenciales reales.
+
+Errores 403 tambien pueden deberse a restricciones de la cuenta/app, acceso a la lista, falta de Premium o usuarios no autorizados.
+El cambio añade el flujo de autorizacion; no evita las restricciones de la API de Spotify.

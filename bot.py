@@ -10,6 +10,7 @@ import logging
 from collections import deque
 from urllib.parse import urlparse
 import discord
+from spotify_client import SpotifyClient, SpotifyError
 from discord import app_commands
 from discord.voice_state import VoiceConnectionState
 import shutil
@@ -33,6 +34,7 @@ lock = asyncio.Lock()
 generation = 0
 error = ""
 loop = None
+spotify = SpotifyClient()
 
 # Public, authorized streams only. Never request DRM formats or login cookies.
 def resolve(query):
@@ -362,33 +364,46 @@ async def advance():
             error += " Cola conservada; usa /retry para continuar."
 
 async def spotify_tracks(link):
-    match = re.fullmatch(r"https://open\.spotify\.com/playlist/([A-Za-z0-9]+)(?:\?[^#]*)?", link)
-    if not match:
-        raise ValueError("Enlace de playlist inválido")
-    if not os.getenv("SPOTIFY_CLIENT_ID") or not os.getenv("SPOTIFY_CLIENT_SECRET"):
-        raise ValueError("Configura SPOTIFY_CLIENT_ID y SPOTIFY_CLIENT_SECRET para importar Spotify")
-    async with ClientSession(timeout=ClientTimeout(total=30)) as session:
-        async with session.post("https://accounts.spotify.com/api/token", data={"grant_type":"client_credentials"}, auth=__import__("aiohttp").BasicAuth(os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"])) as response:
-            response.raise_for_status()
-            token = (await response.json())["access_token"]
-        url = "https://api.spotify.com/v1/playlists/" + match.group(1) + "/items"
-        tracks = []
-        while url and len(tracks) < 500:
-            if urlparse(url).netloc != "api.spotify.com":
-                raise ValueError("Invalid Spotify pagination")
-            async with session.get(url, headers={"Authorization":"Bearer " + token}) as response:
-                response.raise_for_status()
-                data = await response.json()
-            for row in data.get("items", []):
-                t = row.get("item") or row.get("track")
-                if t and t.get("name") and t.get("artists") and not t.get("is_local"):
-                    tracks.append(t["name"] + " " + " ".join(a["name"] for a in t["artists"]))
-            url = data.get("next")
-        return tracks[:500]
+    return await spotify.tracks(link)
+
+
+async def spotify_callback(request):
+    headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+    try:
+        await spotify.complete_authorization(request.query)
+        logging.info("Spotify account authorization completed")
+        return web.Response(text="Spotify conectado. Vuelve a Discord y usa /playlist. Ya puedes desactivar la direccion web de FadeHost para evitar la suspension.", headers=headers)
+    except SpotifyError as exc:
+        return web.Response(status=400, text=str(exc), headers=headers)
+    except Exception:
+        logging.error("Spotify callback failed; authorization was not completed")
+        return web.Response(status=500, text="No se pudo guardar la conexion de Spotify. Revisa el almacenamiento y vuelve a usar /spotify.", headers=headers)
+
+
+@tree.command(name="spotify", description="Conecta tu cuenta de Spotify para importar playlists")
+@app_commands.default_permissions(manage_guild=True)
+async def slash_spotify(interaction: discord.Interaction):
+    guild = configured_guild()
+    permissions = getattr(interaction.user, "guild_permissions", None)
+    if not guild or interaction.guild_id != guild.id or not permissions or not permissions.manage_guild:
+        await interaction.response.send_message("Solo un administrador del servidor puede conectar Spotify.", ephemeral=True)
+        return
+    try:
+        link = spotify.authorization_url()
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="Conectar Spotify", url=link))
+        await interaction.response.send_message(
+            "Autoriza la lectura de tus listas de Spotify. Este enlace caduca en 10 minutos. "
+            "La Redirect URI de tu app debe coincidir con la direccion HTTPS del bot seguida de /spotify/callback. "
+            "Tras conectar puedes desactivar la direccion web en FadeHost; la conexion se renovara sin el panel.",
+            view=view, ephemeral=True)
+    except SpotifyError as exc:
+        await interaction.response.send_message(str(exc), ephemeral=True)
+
 
 @web.middleware
 async def auth(request, handler):
-    if request.path == "/health":
+    if request.path in ("/health", "/spotify/callback"):
         return await handler(request)
     if len(PASSWORD) < 16:
         return web.Response(status=503, text="Panel bloqueado: configura PANEL_PASSWORD en FadeHost.")
@@ -615,7 +630,8 @@ async def main():
     app.router.add_get("/api/status",status)
     app.router.add_post("/api/action",action)
     app.router.add_get("/health", health)
-    runner = web.AppRunner(app)
+    app.router.add_get("/spotify/callback", spotify_callback)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
         await web.TCPSite(runner,"0.0.0.0",PORT).start()

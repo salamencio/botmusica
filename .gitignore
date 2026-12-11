@@ -3,3 +3,8 @@
 __pycache__/
 *.pyc
 cookies.txt
+
+.spotify_tokens.json
+spotify-tokens.json
+.spotify_tokens.json.*
+spotify-tokens.json.*
