@@ -4,6 +4,28 @@ Copia de [santolv/mibotmusica](https://github.com/santolv/mibotmusica).
 El bot mantiene la base original y añade autorizacion de usuario de Spotify con renovacion automatica.
 Bot para un servidor de Discord, con comandos y panel web privado.
 
+## Importar listas sin Spotify Premium
+
+Entra en un canal de voz y ejecuta **/importar**, adjuntando un archivo TXT o CSV en el campo **archivo**.
+El bot conecta al canal, anade las canciones a la cola y comienza a reproducir. Se conserva el orden y los duplicados.
+Maximo 500 canciones en la cola y 512 KB por archivo. Si el archivo es incorrecto o la cola no tiene espacio, no se anade ninguna cancion del archivo.
+
+TXT: una cancion y artista por linea. Ejemplo:
+
+```text
+Evanescence - Going Under
+My Chemical Romance - Helena
+Pink Floyd - Time
+```
+
+CSV: acepta columnas `Title,Artist`, `Titulo,Artista` o `Track Name,Artist Name(s)`.
+Tambien acepta CSV sin cabecera (primera columna titulo, segunda artista), separadores coma/punto y coma, TSV y archivos UTF-8/UTF-16 o Windows-1252.
+Hay archivos de ejemplo en [ejemplos/lista.txt](ejemplos/lista.txt) y [ejemplos/lista.csv](ejemplos/lista.csv).
+
+El archivo contiene nombres de canciones, no enlaces de Spotify. Esta funcion no consulta la API de Spotify.
+La busqueda y el acceso a audio siguen dependiendo de los proveedores.
+Para importar directamente un enlace con `/playlist`, la aplicacion de Spotify necesita una cuenta propietaria Premium y autorizacion de usuario.
+
 ## Desplegar en FadeHost
 
 1. Crea una aplicacion y su bot en https://discord.com/developers/applications .

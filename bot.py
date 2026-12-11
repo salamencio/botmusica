@@ -11,6 +11,8 @@ from collections import deque
 from urllib.parse import urlparse
 import discord
 from spotify_client import SpotifyClient, SpotifyError
+from playlist_files import parse_playlist, MAX_BYTES, EXTENSIONS
+from pathlib import Path
 from discord import app_commands
 from discord.voice_state import VoiceConnectionState
 import shutil
@@ -490,16 +492,21 @@ async def discord_control(interaction, cmd, **data):
         return
     await interaction.response.defer(ephemeral=True)
     try:
-        if cmd in ("play", "playlist", "join"):
-            tracks = await spotify_tracks(data["link"]) if cmd == "playlist" else ([data["query"].strip()] if cmd == "play" else [])
+        if cmd in ("play", "playlist", "join", "import_file"):
+            if cmd == "import_file":
+                attachment = data["attachment"]
+                raw = await attachment.read()
+                tracks = parse_playlist(raw, attachment.filename)
+            else:
+                tracks = await spotify_tracks(data["link"]) if cmd == "playlist" else ([data["query"].strip()] if cmd == "play" else [])
             async with lock:
+                if len(queue) + len(tracks) > 500:
+                    raise ValueError("Cola llena (máximo 500).")
                 vc = guild.voice_client
                 if vc and vc.is_connected() and vc.channel != voice.channel:
                     raise ValueError("Entra en el canal donde está el bot.")
                 if not vc or not vc.is_connected():
                     await connect_voice(voice.channel)
-                if len(queue) + len(tracks) > 500:
-                    raise ValueError("Cola llena (máximo 500).")
                 queue.extend(tracks)
             asyncio.create_task(advance())
             await interaction.followup.send("Conectado." if cmd == "join" else f"Añadidas {len(tracks)} canciones. Usa /queue para ver el estado.")
@@ -539,6 +546,18 @@ async def slash_play(interaction: discord.Interaction, cancion: str):
 @tree.command(name="playlist", description="Importa una playlist de Spotify")
 async def slash_playlist(interaction: discord.Interaction, enlace: str):
     await discord_control(interaction, "playlist", link=enlace)
+
+@tree.command(name="importar", description="Carga canciones desde un archivo TXT o CSV, sin Spotify")
+@app_commands.describe(archivo="TXT: una cancion y artista por linea. CSV: columnas de titulo y artista.")
+async def slash_importar(interaction: discord.Interaction, archivo: discord.Attachment):
+    if archivo.size > MAX_BYTES:
+        await interaction.response.send_message("El archivo supera 512 KB.", ephemeral=True)
+        return
+    if Path(archivo.filename).suffix.casefold() not in EXTENSIONS:
+        await interaction.response.send_message("Adjunta un archivo .txt o .csv con nombres de canciones y artistas.", ephemeral=True)
+        return
+    await discord_control(interaction, "import_file", attachment=archivo)
+
 
 @tree.command(name="pause", description="Pausa la música")
 async def slash_pause(interaction: discord.Interaction):
