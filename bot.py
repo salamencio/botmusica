@@ -17,7 +17,7 @@ from discord import app_commands
 from discord.voice_state import VoiceConnectionState
 import shutil
 from aiohttp import web, ClientSession, ClientTimeout
-from media_sources import resolve, OPUS_BITRATE, opus_options
+from media_sources import resolve, OPUS_BITRATE, opus_options, stream_input_options
 
 logging.basicConfig(level=logging.INFO)
 TOKEN = os.environ["DISCORD_TOKEN"]
@@ -196,7 +196,7 @@ class MeasuredPCM(discord.PCMVolumeTransformer):
 def make_pcm(url=None, tone=False):
     # Same input options, audio mapping and PCM format as the successful PC test.
     # FFmpegPCMAudio sets -f s16le -ar 48000 -ac 2 itself.
-    before = "-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+    before = stream_input_options(url)
     if tone:
         before = "-nostdin -f lavfi"
         url = "sine=frequency=440:sample_rate=48000:duration=5"
@@ -228,7 +228,7 @@ class MeasuredOpus(discord.FFmpegOpusAudio):
 
 
 def make_opus(url=None, tone=False):
-    before = "-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+    before = stream_input_options(url)
     level = volume
     if tone:
         before = "-nostdin -f lavfi"
@@ -270,6 +270,10 @@ async def playback_finished(epoch, source, title, exc):
                 error = f"Audio PCM silencioso para {title} (comprueba el volumen)."
             if error:
                 logging.warning("%s", error)
+                if hasattr(source, "requested_track"):
+                    queue.appendleft(source.requested_track)
+                    error += " Cola detenida para conservar el orden. Usa /retry o /skip."
+                return
     await advance()
 
 
@@ -319,28 +323,28 @@ async def advance():
         if not shutil.which("ffmpeg"):
             error = "FFmpeg no está instalado en FadeHost"
             return
-        attempts = 0
-        while queue and attempts < 3:
-            attempts += 1
-            track = queue.popleft()
-            revision = queue_revision
-            try:
-                url, title = await asyncio.wait_for(asyncio.to_thread(resolve, track), 45)
-                if revision != queue_revision:
-                    return
-                await ensure_voice_ready(vc)
-                if revision != queue_revision:
-                    return
-                source = make_opus(url)
-                start_audio(vc, source, title)
+        if not queue:
+            return
+        track = queue.popleft()
+        revision = queue_revision
+        try:
+            url, title = await asyncio.wait_for(asyncio.to_thread(resolve, track), 45)
+            if revision != queue_revision:
                 return
-            except Exception as exc:
-                if revision != queue_revision:
-                    return
-                logging.exception("Could not play track: %s", type(exc).__name__)
-                error = "No se pudo reproducir: " + track + ". " + (str(exc) if isinstance(exc, ValueError) else "Error de conexión o reproducción.")
-        if queue:
-            error += " Cola conservada; usa /retry para continuar."
+            await ensure_voice_ready(vc)
+            if revision != queue_revision:
+                return
+            source = make_opus(url)
+            source.requested_track = track
+            start_audio(vc, source, title)
+        except Exception as exc:
+            if revision != queue_revision:
+                return
+            queue.appendleft(track)
+            logging.warning("Queue paused on unavailable track: %s (%s)", track, type(exc).__name__)
+            detail = str(exc) if isinstance(exc, ValueError) else "Error de conexion o reproduccion."
+            error = f"No se pudo reproducir {track}. {detail} Cola detenida para conservar el orden. Usa /retry para reintentar o /skip para saltar SOLO esta cancion."
+
 
 async def spotify_tracks(link):
     return await spotify.tracks(link)
@@ -458,6 +462,7 @@ async def action(request):
         return web.json_response({"error":str(exc) if isinstance(exc, ValueError) else "Error de conexión o proveedor; consulta los logs"},status=400)
 
 async def discord_control(interaction, cmd, **data):
+    global current, generation
     guild = configured_guild()
     if not guild or interaction.guild_id != guild.id:
         await interaction.response.send_message("Servidor no configurado.", ephemeral=True)
@@ -484,24 +489,38 @@ async def discord_control(interaction, cmd, **data):
             else:
                 tracks = await spotify_tracks(data["link"]) if cmd == "playlist" else ([data["query"].strip()] if cmd == "play" else [])
             async with lock:
-                if len(queue) + len(tracks) > 500:
+                if (0 if cmd == "import_file" and data.get("replace", True) else len(queue)) + len(tracks) > 500:
                     raise ValueError("Cola llena (máximo 500).")
                 vc = guild.voice_client
                 if vc and vc.is_connected() and vc.channel != voice.channel:
                     raise ValueError("Entra en el canal donde está el bot.")
                 if not vc or not vc.is_connected():
                     await connect_voice(voice.channel)
+                replacing = cmd == "import_file" and data.get("replace", True)
+                if replacing:
+                    generation += 1
+                    clear_pending()
+                    current = None
+                    if vc.is_playing() or vc.is_paused():
+                        stop_audio(vc)
                 queue.extend(tracks)
             asyncio.create_task(advance())
-            await interaction.followup.send("Conectado." if cmd == "join" else f"Añadidas {len(tracks)} canciones. Usa /queue para ver el estado.")
+            message = "Conectado." if cmd == "join" else f"Añadidas {len(tracks)} canciones. Usa /queue para ver el estado."
+            if replacing:
+                message = f"Lista cargada: {len(tracks)} canciones en el orden del archivo. Empieza por: {tracks[0]}."
+            await interaction.followup.send(message)
         else:
-            global current, generation
             async with lock:
                 vc = guild.voice_client
                 if not vc or vc.channel != voice.channel:
                     raise ValueError("Debes estar en el canal del bot.")
                 if cmd == "skip":
-                    stop_audio(vc)
+                    if vc.is_playing() or vc.is_paused():
+                        stop_audio(vc)
+                    else:
+                        if queue:
+                            queue.popleft()
+                        asyncio.create_task(advance())
                 elif cmd == "pause":
                     vc.pause()
                 elif cmd == "resume":
@@ -532,15 +551,15 @@ async def slash_playlist(interaction: discord.Interaction, enlace: str):
     await discord_control(interaction, "playlist", link=enlace)
 
 @tree.command(name="importar", description="Carga canciones desde un archivo TXT o CSV, sin Spotify")
-@app_commands.describe(archivo="TXT: una cancion y artista por linea. CSV: columnas de titulo y artista.")
-async def slash_importar(interaction: discord.Interaction, archivo: discord.Attachment):
+@app_commands.describe(archivo="TXT o CSV en el orden que quieres escuchar.", reemplazar="True: reinicia desde la primera. False: anade al final.")
+async def slash_importar(interaction: discord.Interaction, archivo: discord.Attachment, reemplazar: bool = True):
     if archivo.size > MAX_BYTES:
         await interaction.response.send_message("El archivo supera 512 KB.", ephemeral=True)
         return
     if Path(archivo.filename).suffix.casefold() not in EXTENSIONS:
         await interaction.response.send_message("Adjunta un archivo .txt o .csv con nombres de canciones y artistas.", ephemeral=True)
         return
-    await discord_control(interaction, "import_file", attachment=archivo)
+    await discord_control(interaction, "import_file", attachment=archivo, replace=reemplazar)
 
 
 @tree.command(name="limpiar", description="Vacia la cola pendiente sin cortar la cancion actual")

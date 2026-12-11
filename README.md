@@ -7,7 +7,7 @@ Bot para un servidor de Discord, con comandos y panel web privado.
 ## Importar listas sin Spotify Premium
 
 Entra en un canal de voz y ejecuta **/importar**, adjuntando un archivo TXT o CSV en el campo **archivo**.
-El bot conecta al canal, anade las canciones a la cola y comienza a reproducir. Se conserva el orden y los duplicados.
+Por defecto, el bot sustituye la cola, detiene la cancion anterior y empieza por la primera del archivo. Se conserva el orden y los duplicados. Usa reemplazar=False para anadir al final.
 Maximo 500 canciones en la cola y 512 KB por archivo. Si el archivo es incorrecto o la cola no tiene espacio, no se anade ninguna cancion del archivo.
 
 TXT: una cancion y artista por linea. Ejemplo:
@@ -110,3 +110,13 @@ El cambio añade el flujo de autorizacion; no evita las restricciones de la API 
 - Los formatos marcados como preview o fragmento se excluyen antes de seleccionar el audio.
 - Un enlace directo respeta la version que has elegido, siempre que sea una fuente publica completa y accesible.
 - La salida sigue siendo con compresion. Una grabacion de baja calidad o el canal de Discord pueden limitar el resultado.
+
+## Coincidencia de grabaciones y orden estricto
+
+- El CSV conserva titulo, artista, album y duracion de cada pista. La columna `Duration (ms)` se interpreta en milisegundos.
+- La busqueda elimina del texto de consulta los sufijos de remasterizacion, por ejemplo `Run to the Hills - 2015 Remaster`, para buscar el titulo y artista correctos.
+- Los directos, covers, remixes y otras versiones se rechazan cuando no se piden. Se comprueban titulo y artista, ademas de la duracion cuando el archivo la aporta.
+- Una grabacion de 75 segundos no se acepta para una pista de 238 segundos.
+- Si no encuentra una grabacion valida, la cola se detiene y conserva esa pista al principio. No salta automaticamente las canciones que fallan. `/retry` reintenta; `/skip` descarta solo la primera pista pendiente cuando no hay ninguna sonando.
+- En HLS se solicita comenzar por el primer segmento. Esto no convierte una subida recortada en la grabacion original.
+- YouTube puede rechazar peticiones desde el alojamiento. Esta correccion no elude sus verificaciones ni garantiza que haya una fuente completa accesible de cada cancion.

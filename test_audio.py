@@ -68,7 +68,7 @@ class SourceTests(unittest.TestCase):
 
     def test_youtube_preferred_and_only_best_match_resolved(self):
         factory = FakeFactory({
-            "ytsearch5:Band Song official audio": {"entries": [
+            "ytsearch10:Band Song official audio": {"entries": [
                 {"title": "Band Song Remix", "url": "https://youtube.com/watch?v=remix"},
                 {"title": "Band Song Official Audio", "url": "https://youtube.com/watch?v=official"}]},
             "https://youtube.com/watch?v=official": stream("Band Song Official Audio"),
@@ -79,15 +79,15 @@ class SourceTests(unittest.TestCase):
 
     def test_soundcloud_fallback_when_youtube_unavailable(self):
         factory = FakeFactory({
-            "ytsearch5:Band Song official audio": RuntimeError("unavailable"),
-            "scsearch5:Band Song": {"entries": [{"title": "Band Song", "url": "https://soundcloud.com/band/song"}]},
+            "ytsearch10:Band Song official audio": RuntimeError("unavailable"),
+            "scsearch10:Band Song": {"entries": [{"title": "Band Song", "url": "https://soundcloud.com/band/song"}]},
             "https://soundcloud.com/band/song": stream(),
         })
         self.assertEqual(resolve("Band Song", factory)[1], "Band Song")
 
     def test_preview_not_selected_even_if_provider_only_offers_previews(self):
         factory = FakeFactory({
-            "scsearch5:Band Song": {"entries": [{"title": "Band Song", "url": "https://soundcloud.com/band/song"}]},
+            "scsearch10:Band Song": {"entries": [{"title": "Band Song", "url": "https://soundcloud.com/band/song"}]},
             "https://soundcloud.com/band/song": {"title": "Band Song", "formats": [stream(format_id="mp3_preview")]},
         })
         with self.assertRaisesRegex(ValueError, "version completa"):
@@ -138,7 +138,7 @@ class ClearQueueTests(unittest.IsolatedAsyncioTestCase):
             "lock": asyncio.Lock(), "asyncio": asyncio, "resolve": Mock(),
             "ensure_voice_ready": AsyncMock(), "make_opus": Mock(), "start_audio": Mock(),
             "shutil": SimpleNamespace(which=lambda name: "/usr/bin/ffmpeg"),
-            "logging": SimpleNamespace(exception=Mock()),
+            "logging": SimpleNamespace(exception=Mock(), warning=Mock()),
         }
         exec(compile(ast.Module(body=functions, type_ignores=[]), "bot.py", "exec"), self.ns)
 
@@ -185,6 +185,23 @@ class ClearQueueTests(unittest.IsolatedAsyncioTestCase):
         self.ns["start_audio"].assert_not_called()
         self.assertEqual(self.ns["error"], "")
         self.assertEqual(len(self.queue), 0)
+
+
+    async def test_failed_track_stays_first_and_no_automatic_skip(self):
+        original = list(self.queue)
+        def fail(*args):
+            raise ValueError("No matching complete recording")
+        self.ns["resolve"] = fail
+        await self.ns["advance"]()
+        self.assertEqual(list(self.queue), original)
+        self.ns["start_audio"].assert_not_called()
+        self.assertIn("conservar el orden", self.ns["error"])
+
+    async def test_skip_removes_only_failed_head(self):
+        self.ns["asyncio"] = SimpleNamespace(create_task=lambda task: task.close())
+        await self.ns["discord_control"](self.interaction, "skip")
+        self.assertEqual(list(self.queue), ["Pending two"])
+        self.vc.stop.assert_not_called()
 
 
 if __name__ == "__main__":

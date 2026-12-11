@@ -1,5 +1,6 @@
 """Seleccion de fuentes publicas completas y codificacion para musica."""
 import logging
+import math
 import re
 import time
 import unicodedata
@@ -10,6 +11,7 @@ OPUS_OPTIONS = "-application audio -vbr on -compression_level 7 -frame_duration 
 VERSIONS = {
     "remix", "cover", "karaoke", "instrumental", "live", "slowed",
     "sped", "nightcore", "flip", "bootleg", "8d", "reverb", "acoustic",
+    "concert", "festival", "session", "directo", "vivo", "concierto",
 }
 STOP_WORDS = {"the", "a", "and", "official", "audio", "video", "lyrics", "hd", "hq", "music"}
 
@@ -51,16 +53,66 @@ def audio_formats(context):
         yield choices[-1]
 
 
+def clean_title(title):
+    return re.sub(r"\s*(?:[-–—]\s*|\()\s*(?:(?:19|20)\d{2}\s+)?remaster(?:ed)?(?:\s+(?:19|20)\d{2})?\)?\s*$", "", str(title), flags=re.I).strip()
+
+
+def search_text(query):
+    title = getattr(query, "track_title", "")
+    artist = getattr(query, "track_artist", "")
+    return (clean_title(title) + " " + artist).strip() if title and artist else clean_title(query)
+
+
 def candidate_score(item, query):
-    wanted = words(query) - STOP_WORDS
+    wanted = words(search_text(query)) - STOP_WORDS
     title = words(item.get("title", ""))
-    metadata = title | words(item.get("uploader", "")) | words(item.get("artist", "")) | words(item.get("channel", ""))
+    artist_text = " ".join(str(item.get(key) or "") for key in ("uploader", "artist", "channel", "artists"))
+    metadata = title | words(artist_text)
+    requested_versions = words(query) | words(getattr(query, "album", ""))
+    offered_versions = title | words(item.get("album", ""))
+    if (offered_versions & VERSIONS) - requested_versions:
+        return -1000000
+    if item.get("is_live") or item.get("live_status") == "is_live":
+        return -1000000
+    expected = getattr(query, "expected_duration", None)
+    actual = item.get("duration")
+    if expected and actual is not None:
+        try:
+            actual = float(actual)
+        except (ValueError, TypeError):
+            return -1000000
+        if not math.isfinite(actual) or abs(actual - expected) > max(12, expected * .05):
+            return -1000000
+    known_title = getattr(query, "track_title", "")
+    known_artist = getattr(query, "track_artist", "")
+    if known_title and known_artist:
+        title_tokens = words(clean_title(known_title)) - STOP_WORDS
+        artist_tokens = words(known_artist) - STOP_WORDS
+        if len(title_tokens & title) / max(1, len(title_tokens)) < .85:
+            return -1000000
+        if len(artist_tokens & metadata) / max(1, len(artist_tokens)) < .6:
+            return -1000000
     coverage = len(wanted & metadata) / max(1, len(wanted))
-    unwanted_versions = (title & VERSIONS) - words(query)
-    score = 100 * coverage - 80 * len(unwanted_versions)
+    score = 100 * coverage
     if "official" in title or item.get("channel_is_verified"):
         score += 5
+    if expected and actual is not None:
+        score += 10
     return score
+
+
+class StreamURL(str):
+    def __new__(cls, value, protocol=""):
+        instance = super().__new__(cls, value)
+        instance.media_protocol = protocol
+        return instance
+
+
+def stream_input_options(url):
+    options = "-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+    if str(getattr(url, "media_protocol", "")).startswith("m3u8"):
+        options += " -live_start_index 0 -prefer_x_start 0"
+    return options
 
 
 def opus_options(level):
@@ -86,15 +138,15 @@ def resolve(query, factory=None):
         else:
             raise ValueError("Solo se admiten enlaces publicos de SoundCloud o YouTube.")
     else:
-        targets = (("YouTube", "ytsearch5:" + query + " official audio"),
-                   ("SoundCloud", "scsearch5:" + query))
+        targets = (("YouTube", "ytsearch10:" + search_text(query) + " official audio"),
+                   ("SoundCloud", "scsearch10:" + search_text(query)))
     started = time.monotonic()
     for provider, target in targets:
         try:
             if direct:
                 candidates = [target]
             else:
-                # Read only lightweight search entries, then resolve at most two good matches.
+                # Read only lightweight search entries, then resolve at most six good matches.
                 with factory({**options, "extract_flat": "in_playlist"}) as ydl:
                     result = ydl.extract_info(target, download=False)
                     entries = list((result or {}).get("entries", []))
@@ -102,7 +154,7 @@ def resolve(query, factory=None):
                 entries.sort(key=lambda item: candidate_score(item, query), reverse=True)
                 candidates = [
                     item.get("webpage_url") or item.get("url")
-                    for item in entries[:2]
+                    for item in entries[:6]
                 ]
             for candidate in candidates:
                 if not candidate or urlparse(candidate).scheme not in {"http", "https"}:
@@ -112,7 +164,9 @@ def resolve(query, factory=None):
                         item = ydl.extract_info(candidate, download=False)
                     if not usable(item) or not item.get("url"):
                         continue
-                    if not direct and candidate_score(item, query) < 45:
+                    if not direct and candidate_score(item, query) < 70:
+                        continue
+                    if getattr(query, "expected_duration", None) and not item.get("duration"):
                         continue
                     if urlparse(item["url"]).scheme not in {"http", "https"}:
                         continue
@@ -122,7 +176,7 @@ def resolve(query, factory=None):
                         item.get("acodec"), item.get("abr"), item.get("format_id"),
                         time.monotonic() - started,
                     )
-                    return item["url"], item.get("title") or query
+                    return StreamURL(item["url"], item.get("protocol", "")), item.get("title") or str(query)
                 except Exception as exc:
                     logging.warning("Audio candidate unavailable: %s (%s)", provider, type(exc).__name__)
         except Exception as exc:
