@@ -100,3 +100,13 @@ No publiques estos archivos ni valores. Las pruebas no utilizan credenciales rea
 
 Errores 403 tambien pueden deberse a restricciones de la cuenta/app, acceso a la lista, falta de Premium o usuarios no autorizados.
 El cambio añade el flujo de autorizacion; no evita las restricciones de la API de Spotify.
+
+## Limpiar la cola y calidad de audio
+
+- `/limpiar`: elimina las canciones pendientes sin detener la actual. Debes estar en el canal de voz del bot.
+- Si una cancion se estaba preparando al limpiar, se descarta para que no arranque despues.
+- Opus a 192 kb/s, 48 kHz y dos canales; VBR y modo musica, sin efectos de realce.
+- La busqueda prioriza YouTube y usa SoundCloud como alternativa. Penaliza covers, directos y remixes cuando no se piden.
+- Los formatos marcados como preview o fragmento se excluyen antes de seleccionar el audio.
+- Un enlace directo respeta la version que has elegido, siempre que sea una fuente publica completa y accesible.
+- La salida sigue siendo con compresion. Una grabacion de baja calidad o el canal de Discord pueden limitar el resultado.

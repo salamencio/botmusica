@@ -17,7 +17,7 @@ from discord import app_commands
 from discord.voice_state import VoiceConnectionState
 import shutil
 from aiohttp import web, ClientSession, ClientTimeout
-import yt_dlp
+from media_sources import resolve, OPUS_BITRATE, opus_options
 
 logging.basicConfig(level=logging.INFO)
 TOKEN = os.environ["DISCORD_TOKEN"]
@@ -30,6 +30,7 @@ bot = discord.Client(intents=discord.Intents(guilds=True, voice_states=True))
 tree = app_commands.CommandTree(bot)
 synced = set()
 queue = deque()
+queue_revision = 0
 current = None
 volume = 0.5
 lock = asyncio.Lock()
@@ -38,47 +39,15 @@ error = ""
 loop = None
 spotify = SpotifyClient()
 
-# Public, authorized streams only. Never request DRM formats or login cookies.
-def resolve(query):
-    options = {"format": "bestaudio/best", "quiet": True,
-               "noplaylist": True, "socket_timeout": 5,
-               "extractor_retries": 0, "retries": 0,
-               "ignoreerrors": True, "lazy_playlist": True}
-    # Match the local diagnostic: accept a public SoundCloud track URL or search.
-    if query.startswith(("http://", "https://")):
-        host = urlparse(query).hostname or ""
-        if host == "soundcloud.com" or host.endswith(".soundcloud.com"):
-            targets = (("SoundCloud", query),)
-        elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"):
-            targets = (("YouTube", query),)
-        else:
-            raise ValueError("Solo se admiten enlaces públicos de SoundCloud o YouTube.")
-    else:
-        targets = (("SoundCloud", "scsearch5:" + query), ("YouTube", "ytsearch1:" + query))
-    started = time.monotonic()
-    for provider, target in targets:
-        try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                result = ydl.extract_info(target, download=False)
-                candidates = result.get("entries", []) if result and "entries" in result else [result]
-                for item in candidates:
-                    if not item or not item.get("url"):
-                        continue
-                    if item.get("is_preview") or item.get("has_drm"):
-                        continue
-                    if item.get("availability") in ("private", "premium_only", "subscriber_only", "needs_auth"):
-                        continue
-                    if item.get("policy") in ("BLOCK", "SNIP") or item.get("access") in ("blocked", "preview"):
-                        continue
-                    if urlparse(item["url"]).scheme not in ("http", "https"):
-                        continue
-                    logging.info("Audio source selected: %s; title=%s; duration=%s; format=%s; search=%.2fs",
-                                 provider, item.get("title", "unknown"), item.get("duration"),
-                                 item.get("acodec"), time.monotonic() - started)
-                    return item["url"], item.get("title") or query
-        except Exception as exc:
-            logging.warning("Audio source %s unavailable: %s", provider, type(exc).__name__)
-    raise ValueError("No se encontró una versión accesible sin iniciar sesión.")
+def clear_pending():
+    """Atomic on the asyncio event loop, including while a source is being resolved."""
+    global queue_revision, error
+    removed = len(queue)
+    queue.clear()
+    queue_revision += 1
+    error = ""
+    return removed
+
 
 def configured_guild():
     if GUILD:
@@ -92,6 +61,7 @@ async def on_ready():
     if guild and guild.id not in synced:
         await sync_commands(guild)
     logging.info("FFmpeg available: %s", bool(shutil.which("ffmpeg")))
+    logging.info("Audio output: Opus %s kb/s, 48000 Hz stereo, music VBR, 20 ms frames", OPUS_BITRATE)
 
 async def sync_commands(guild):
     try:
@@ -239,7 +209,7 @@ class MeasuredOpus(discord.FFmpegOpusAudio):
     def __init__(self, url, *, before_options, options):
         # discord.py 2.7.1 interprets explicit "libopus" as stream copy.
         # None forces actual libopus encoding, required for PCM/MP3/AAC and volume filters.
-        super().__init__(url, codec=None, bitrate=96,
+        super().__init__(url, codec=None, bitrate=OPUS_BITRATE,
                          before_options=before_options, options=options)
         self.frames = 0
         self.audio_bytes = 0
@@ -266,7 +236,7 @@ def make_opus(url=None, tone=False):
         level = 1.5  # audible test tone, still well below clipping
     # FFmpegOpusAudio supplies 48 kHz stereo output and 20 ms frames.
     return MeasuredOpus(url, before_options=before,
-                        options=f"-map 0:a:0 -vn -af volume={level:.3f} -frame_duration 20")
+                        options=opus_options(level))
 
 
 async def ensure_voice_ready(vc):
@@ -353,13 +323,20 @@ async def advance():
         while queue and attempts < 3:
             attempts += 1
             track = queue.popleft()
+            revision = queue_revision
             try:
                 url, title = await asyncio.wait_for(asyncio.to_thread(resolve, track), 45)
+                if revision != queue_revision:
+                    return
                 await ensure_voice_ready(vc)
+                if revision != queue_revision:
+                    return
                 source = make_opus(url)
                 start_audio(vc, source, title)
                 return
             except Exception as exc:
+                if revision != queue_revision:
+                    return
                 logging.exception("Could not play track: %s", type(exc).__name__)
                 error = "No se pudo reproducir: " + track + ". " + (str(exc) if isinstance(exc, ValueError) else "Error de conexión o reproducción.")
         if queue:
@@ -432,6 +409,8 @@ async def action(request):
     data = await request.json()
     cmd = data.get("action")
     try:
+        if cmd == "clear":
+            return web.json_response({"ok": True, "removed": clear_pending()})
         if cmd == "import":
             tracks = await spotify_tracks(str(data.get("url","")))
             async with lock:
@@ -455,8 +434,6 @@ async def action(request):
                     random.shuffle(items)
                     queue.clear()
                     queue.extend(items)
-                elif cmd == "clear":
-                    queue.clear()
                 elif cmd == "volume":
                     volume = max(0,min(1,float(data["value"])))
                     if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
@@ -492,6 +469,13 @@ async def discord_control(interaction, cmd, **data):
         return
     await interaction.response.defer(ephemeral=True)
     try:
+        if cmd == "clear":
+            vc = guild.voice_client
+            if vc and vc.channel != voice.channel:
+                raise ValueError("Debes estar en el canal del bot.")
+            removed = clear_pending()
+            await interaction.followup.send(f"Cola vaciada: {removed} canciones pendientes eliminadas. La cancion actual sigue sonando.")
+            return
         if cmd in ("play", "playlist", "join", "import_file"):
             if cmd == "import_file":
                 attachment = data["attachment"]
@@ -557,6 +541,11 @@ async def slash_importar(interaction: discord.Interaction, archivo: discord.Atta
         await interaction.response.send_message("Adjunta un archivo .txt o .csv con nombres de canciones y artistas.", ephemeral=True)
         return
     await discord_control(interaction, "import_file", attachment=archivo)
+
+
+@tree.command(name="limpiar", description="Vacia la cola pendiente sin cortar la cancion actual")
+async def slash_limpiar(interaction: discord.Interaction):
+    await discord_control(interaction, "clear")
 
 
 @tree.command(name="pause", description="Pausa la música")
